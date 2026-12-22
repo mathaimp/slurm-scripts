@@ -1,0 +1,190 @@
+#!/bin/bash
+# View or follow the stdout/stderr log file of a Slurm job by JobID.
+# Usage: slogs [-e] [-f | -l | -n N | -p] [jobid]
+# If jobid is omitted, selects your newest running job (or most recent finished job).
+
+set -o pipefail
+
+usage() {
+    cat <<'EOF'
+Usage: slogs [options] [jobid]
+
+Locate and display/follow the stdout or stderr log file for a Slurm job.
+If jobid is omitted, picks your newest running job (or most recent job from the last 7 days).
+
+Options:
+  -e, --err         Open StdErr instead of StdOut
+  -f, --follow      Follow live with tail -f (default for RUNNING jobs)
+  -l, --less        Open in less (default for finished jobs in a terminal)
+  -n, --lines N     Print the last N lines and exit
+  -p, --path        Print the log file path(s) only
+  -h, --help        Show this help message
+EOF
+}
+
+USE_ERR=false
+MODE=""        # follow | less | lines | path
+LINES=""
+JOBID=""
+
+while (( $# )); do
+    case $1 in
+        -h|--help)   usage; exit 0 ;;
+        -e|--err)    USE_ERR=true; shift ;;
+        -f|--follow) MODE=follow; shift ;;
+        -l|--less)   MODE=less; shift ;;
+        -p|--path)   MODE=path; shift ;;
+        -n|--lines)
+            shift
+            [[ ${1:-} =~ ^[1-9][0-9]*$ ]] || { echo "Error: -n requires a positive integer." >&2; exit 1; }
+            MODE=lines; LINES=$1; shift ;;
+        --) shift; break ;;
+        -*) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+        *)
+            if [[ -n $JOBID ]]; then
+                echo "Error: too many arguments." >&2; usage >&2; exit 1
+            fi
+            JOBID=$1; shift ;;
+    esac
+done
+if (( $# > 0 )); then
+    if [[ -n $JOBID || $# -gt 1 ]]; then
+        echo "Error: too many arguments." >&2; usage >&2; exit 1
+    fi
+    JOBID=$1
+fi
+
+unset SQUEUE_FORMAT SACCT_FORMAT
+
+# Auto-pick jobid if omitted: newest running job, else newest non-pending job in last 7 days
+if [[ -z $JOBID ]]; then
+    JOBID=$(squeue --me -h -t R -S "-i" -O "JobID:" 2>/dev/null | head -n 1)
+    if [[ -z $JOBID ]]; then
+        JOBID=$(sacct -X -n -P -u "$USER" -S "now-7days" -o JobID,State 2>/dev/null |
+                awk -F'|' '$1 != "" && $2 !~ /^PENDING/ { id = $1 } END { print id }')
+    fi
+    if [[ -z $JOBID ]]; then
+        echo "Error: no running or recent jobs found. Pass a JobID explicitly." >&2
+        exit 1
+    fi
+fi
+
+STATE=""
+WORKDIR=""
+STDOUT=""
+STDERR=""
+
+# 1. Try scontrol (running, pending, and recently completed jobs)
+sc_out=$(scontrol show job -o "$JOBID" 2>/dev/null | head -n 1 || true)
+if [[ -n $sc_out ]]; then
+    # Parse key=value tokens cleanly (StdOut/StdErr/WorkDir paths rarely have spaces, handle standard Slurm format)
+    eval "$(awk '
+        function q(s) { gsub(/\047/, "\047\\\047\047", s); return "\047" s "\047" }
+        {
+            for (i = 1; i <= NF; i++) {
+                if ((p = index($i, "=")) > 0) {
+                    k = substr($i, 1, p - 1); v = substr($i, p + 1)
+                    if (k == "JobState") st = v
+                    else if (k == "WorkDir") wd = v
+                    else if (k == "StdOut") so = v
+                    else if (k == "StdErr") se = v
+                }
+            }
+            print "STATE=" q(st)
+            print "WORKDIR=" q(wd)
+            print "STDOUT=" q(so)
+            print "STDERR=" q(se)
+        }' <<< "$sc_out")"
+fi
+
+# 2. Fall back to sacct for older finished jobs
+if [[ -z $STDOUT && -z $STDERR ]]; then
+    sa_out=$(sacct -X -n -P -j "$JOBID" -o State,WorkDir,StdOut,StdErr 2>/dev/null | tail -n 1 || true)
+    if [[ -n $sa_out ]]; then
+        IFS='|' read -r STATE WORKDIR STDOUT STDERR <<< "$sa_out"
+    else
+        # Older Slurm without StdOut/StdErr in sacct
+        sa_out=$(sacct -X -n -P -j "$JOBID" -o State,WorkDir 2>/dev/null | tail -n 1 || true)
+        if [[ -n $sa_out ]]; then
+            IFS='|' read -r STATE WORKDIR <<< "$sa_out"
+        fi
+    fi
+    if [[ -z $STDOUT && -n $WORKDIR && -f "$WORKDIR/slurm-${JOBID}.out" ]]; then
+        STDOUT="$WORKDIR/slurm-${JOBID}.out"
+    fi
+fi
+
+# Expand common Slurm placeholders (%j, %A, %a) if sacct returned unexpanded paths,
+# and resolve relative paths against WorkDir
+resolve_path() {
+    local p=$1
+    if [[ -z $p || $p == "(null)" || $p == "/dev/null" ]]; then
+        echo ""
+        return
+    fi
+    if [[ $JOBID == *_* ]]; then
+        p=${p//%A/${JOBID%%_*}}
+        p=${p//%a/${JOBID#*_}}
+    else
+        p=${p//%j/$JOBID}
+    fi
+    if [[ $p == /* || -z $WORKDIR ]]; then
+        echo "$p"
+    else
+        echo "$WORKDIR/$p"
+    fi
+}
+
+STDOUT=$(resolve_path "$STDOUT")
+STDERR=$(resolve_path "$STDERR")
+
+if [[ -z $STDOUT && -z $STDERR ]]; then
+    echo "Error: no log file found for job $JOBID (interactive job, unknown ID, or StdOut not set)." >&2
+    exit 1
+fi
+
+if [[ $MODE == path ]]; then
+    [[ -n $STDOUT ]] && echo "StdOut: $STDOUT"
+    if [[ -n $STDERR && $STDERR != "$STDOUT" ]]; then
+        echo "StdErr: $STDERR"
+    fi
+    exit 0
+fi
+
+if $USE_ERR; then
+    LOG=${STDERR:-$STDOUT}
+    if [[ -z $STDERR && -n $STDOUT ]]; then
+        echo "Note: StdErr not separate; showing StdOut ($STDOUT)" >&2
+    fi
+else
+    LOG=${STDOUT:-$STDERR}
+fi
+
+if [[ ! -f $LOG ]]; then
+    echo "Log file does not exist yet: $LOG (job $JOBID state: ${STATE:-unknown})" >&2
+    exit 1
+fi
+
+# Default mode: follow if RUNNING in a tty (bounded tail if piped/non-interactive),
+# else less (tty) or cat
+if [[ -z $MODE ]]; then
+    if [[ $STATE == RUNNING* ]]; then
+        if [[ -t 1 ]]; then
+            MODE=follow
+        else
+            MODE=lines; LINES=100
+        fi
+    elif [[ -t 1 ]]; then
+        MODE=less
+    else
+        MODE=cat
+    fi
+fi
+
+echo "==> Job $JOBID (${STATE:-unknown}): $LOG <==" >&2
+case $MODE in
+    follow) exec tail -n 50 -f "$LOG" ;;
+    lines)  exec tail -n "$LINES" "$LOG" ;;
+    less)   exec less +G -R "$LOG" ;;
+    cat)    exec cat "$LOG" ;;
+esac

@@ -1,0 +1,210 @@
+#!/bin/bash
+# Show which compute nodes you ran jobs on recently, when each was last used,
+# and its current GPU availability — helpful for tracking per-node weekly-purged /scratch.
+# Usage: my_scratch [days]   (default 14)
+# Colors on in a terminal; NO_COLOR=1 / FORCE_COLOR=1 to override.
+
+set -o pipefail
+
+usage() {
+    cat <<'EOF'
+Usage: my_scratch [days]
+
+List compute nodes you used in the last [days] days (default: 14), showing
+GPU type, last job end time, age (color-coded for the 7-day scratch purge),
+job count, and current GPU availability.
+
+Options:
+  -h, --help    Show this help message
+EOF
+}
+
+case ${1:-} in
+    -h|--help) usage; exit 0 ;;
+    -*)        echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+esac
+if (( $# > 1 )); then
+    echo "Error: too many arguments." >&2
+    usage >&2
+    exit 1
+fi
+
+days="${1:-14}"
+if [[ ! $days =~ ^[1-9][0-9]*$ ]]; then
+    echo "Error: days must be a positive whole number, got '$days'" >&2
+    exit 1
+fi
+
+unset SACCT_FORMAT
+export SLURM_TIME_FORMAT=standard
+
+color=0
+{ [ -t 1 ] && [ -z "$NO_COLOR" ]; } || [ -n "$FORCE_COLOR" ] && color=1
+
+raw=$(sacct -X -n -P -u "$USER" -S "now-${days}days" -o NodeList,State,End,Start) || exit 1
+nodes_info=$(scontrol show node -o 2>/dev/null || true)
+now_local=$(date '+%Y-%m-%dT%H:%M:%S')
+
+# Expand any compressed/multi-node NodeList entries into one line per node
+expanded=""
+if [[ -n $raw ]]; then
+    declare -A host_cache=()
+    while IFS='|' read -r nlist state end_t start_t; do
+        [[ -z $nlist || $nlist == None* ]] && continue
+        if [[ $nlist == *[* || $nlist == *,* ]]; then
+            if [[ -z ${host_cache[$nlist]+x} ]]; then
+                host_cache[$nlist]=$(scontrol show hostnames "$nlist" 2>/dev/null || printf '%s\n' "$nlist")
+            fi
+            while IFS= read -r nd; do
+                [[ -n $nd ]] && expanded+="${nd}|${state}|${end_t}|${start_t}"$'\n'
+            done <<< "${host_cache[$nlist]}"
+        else
+            expanded+="${nlist}|${state}|${end_t}|${start_t}"$'\n'
+        fi
+    done <<< "$raw"
+fi
+
+if [[ -z $expanded ]]; then
+    echo "No compute nodes used in the last $days day(s)."
+    exit 0
+fi
+
+awk -v color="$color" -v now_ts="$now_local" -v days="$days" '
+function c(code, s) { return color ? "\033[" code "m" s "\033[0m" : s }
+function ts_to_sec(ts,   a, y, m, d, era, yoe, doy, doe, ds) {
+    if (ts == "" || ts !~ /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}/) return -1
+    split(ts, a, /[-T:]/)
+    y = a[1] + 0; m = a[2] + 0; d = a[3] + 0
+    if (m <= 2) y--
+    era = int(y / 400)
+    yoe = y - era * 400
+    doy = int((153 * (m + (m > 2 ? -3 : 9)) + 2) / 5) + d - 1
+    doe = yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy
+    ds = era * 146097 + doe - 719468
+    return ds * 86400 + a[4] * 3600 + a[5] * 60 + a[6]
+}
+function fmt_age(sec,   d, h, m) {
+    if (sec < 0) sec = 0
+    d = int(sec / 86400); h = int((sec % 86400) / 3600); m = int((sec % 3600) / 60)
+    if (d > 0) return sprintf("%dd %dh", d, h)
+    if (h > 0) return sprintf("%dh %dm", h, m)
+    return sprintf("%dm", m)
+}
+BEGIN {
+    now_sec = ts_to_sec(now_ts)
+}
+# First file: scontrol show node -o
+FNR == NR {
+    split("", f)
+    for (i = 1; i <= NF; i++)
+        if ((p = index($i, "=")) > 0) f[substr($i, 1, p - 1)] = substr($i, p + 1)
+    nd = f["NodeName"]
+    if (nd == "") next
+
+    gtot = 0; gty = ""
+    g = f["Gres"]; gsub(/\([^)]*\)/, "", g)
+    n = split(g, parts, ",")
+    for (i = 1; i <= n; i++) {
+        if (parts[i] !~ /^gpu:/) continue
+        m = split(parts[i], q, ":")
+        gtot += q[m]
+        if (m >= 3 && index("," gty ",", "," q[2] ",") == 0)
+            gty = gty (gty ? "," : "") q[2]
+    }
+    if (gtot > 0 && gty == "") { split(f["AvailableFeatures"], af, ","); gty = af[1] }
+    if (gtot == 0 || gty == "" || gty == "(null)") gty = "-"
+
+    galloc = 0
+    n = split(f["AllocTRES"], parts, ",")
+    for (i = 1; i <= n; i++)
+        if (parts[i] ~ /^gres\/gpu=/) { sub(/^[^=]*=/, "", parts[i]); galloc = parts[i] + 0 }
+
+    cfree = f["CPUTot"] - f["CPUAlloc"]
+    mfree = f["RealMemory"] - (f["MemSpecLimit"] + 0) - f["AllocMem"]
+    gfree = gtot - galloc; if (gfree < 0) gfree = 0
+    st = f["State"]
+    if (st ~ /DRAIN|DOWN|FAIL|MAINT|REBOOT|NOT_RESPONDING|ALLOCATED|RESERVED|\*/ || cfree <= 0 || mfree <= 0) gfree = 0
+
+    node_gtype[nd] = gty
+    node_gtot[nd] = gtot
+    node_gfree[nd] = gfree
+    node_state[nd] = st
+    next
+}
+# Second file: expanded sacct rows (Node|State|End|Start)
+{
+    split($0, r, "|")
+    nd = r[1]; st = r[2]; et = r[3]; srt = r[4]
+    if (nd == "") next
+    sub(/ .*/, "", st)
+    if (st == "PENDING") next
+
+    if (!(nd in seen)) { seen[nd] = 1; list[++nn] = nd; last_sec[nd] = -1 }
+    jobs[nd]++
+
+    if (st == "RUNNING" || st == "COMPLETING") {
+        active[nd] = 1
+        last_sec[nd] = now_sec
+        last_str[nd] = "active now"
+    } else if (!active[nd]) {
+        sec = ts_to_sec(et)
+        if (sec < 0) sec = ts_to_sec(srt)
+        if (sec > last_sec[nd]) {
+            last_sec[nd] = sec
+            ts = (ts_to_sec(et) >= 0) ? et : srt
+            sub(/T/, " ", ts)
+            last_str[nd] = substr(ts, 1, 16)
+        }
+    }
+}
+END {
+    if (nn == 0) { print "No compute nodes used in the last " days " day(s)."; exit }
+
+    # Sort newest first
+    for (i = 1; i <= nn; i++) {
+        for (j = i + 1; j <= nn; j++) {
+            if (last_sec[list[j]] > last_sec[list[i]]) {
+                tmp = list[i]; list[i] = list[j]; list[j] = tmp
+            }
+        }
+    }
+
+    printf "%s\n", c("1", sprintf("%-12s %-12s %-18s %-10s %-5s %s",
+        "Node", "GPU_Type", "LastUsed", "Age", "Jobs", "Now(GPU)"))
+    for (i = 1; i <= nn; i++) {
+        nd = list[i]
+        gty = (nd in node_gtype) ? node_gtype[nd] : "?"
+        lu = (last_str[nd] != "") ? last_str[nd] : "unknown"
+
+        if (active[nd]) {
+            age_col = c("36", sprintf("%-10s", "running"))
+        } else if (last_sec[nd] >= 0) {
+            age_s = now_sec - last_sec[nd]
+            age_txt = sprintf("%-10s", fmt_age(age_s))
+            ac = (age_s >= 7 * 86400) ? "31" : (age_s >= 4 * 86400) ? "33" : "32"
+            age_col = c(ac, age_txt)
+        } else {
+            age_col = sprintf("%-10s", "?")
+        }
+
+        if (nd in node_state) {
+            st = node_state[nd]
+            if (length(st) > 14) st = substr(st, 1, 13) "~"
+            if (node_gtot[nd] > 0) {
+                gf = node_gfree[nd]; gt = node_gtot[nd]
+                gc = (gf <= 0) ? "31" : (gf < gt / 2) ? "33" : "32"
+                now_col = c(gc, gf "/" gt) " (" st ")"
+            } else {
+                now_col = c("90", "0/0") " (" st ")"
+            }
+        } else {
+            now_col = c("90", "unknown")
+        }
+
+        printf "%s %s %-18s %s %-5d %s\n",
+            c("1", sprintf("%-12s", nd)),
+            (gty == "-") ? c("90", sprintf("%-12s", gty)) : c("36", sprintf("%-12s", gty)),
+            lu, age_col, jobs[nd], now_col
+    }
+    printf "%s\n", c("2;90", "Tip: yellow = 4-6d old (nearing weekly purge), red = 7d+ old. Refresh on-node with: keep_scratch /scratch/$USER")
+}' <(printf '%s\n' "$nodes_info") <(printf '%s' "$expanded")

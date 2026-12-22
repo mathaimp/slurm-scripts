@@ -1,0 +1,121 @@
+#!/bin/bash
+# Per-node CPU / memory / GPU availability (one scontrol call for all nodes)
+# Usage: node_status [partition[,partition...]]
+# Free = what Slurm can still hand out. Draining/down/reserved/allocated nodes show 0 free.
+# Colors are on when output is a terminal; set NO_COLOR=1 to disable, FORCE_COLOR=1 to force.
+
+set -o pipefail
+
+usage() {
+    cat <<'EOF'
+Usage: node_status [partition[,partition...]]
+
+Show per-node state, free/total CPUs, free/total usable RAM (GB), free/total GPUs,
+and GPU type across the cluster (or selected partition(s)).
+
+Options:
+  -h, --help    Show this help message
+EOF
+}
+
+case ${1:-} in
+    -h|--help) usage; exit 0 ;;
+    -*)        echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+esac
+if (( $# > 1 )); then
+    echo "Error: too many arguments." >&2
+    usage >&2
+    exit 1
+fi
+
+part="${1:-}"
+color=0
+{ [ -t 1 ] && [ -z "$NO_COLOR" ]; } || [ -n "$FORCE_COLOR" ] && color=1
+
+nodes=$(scontrol show node -o) || exit 1
+
+printf '%s\n' "$nodes" | awk -v color="$color" -v part="$part" '
+function c(code, s) { return color ? "\033[" code "m" s "\033[0m" : s }
+
+# Color a free/total cell: green = mostly free, yellow = partly used, red = none free, grey = none exist
+function usage(free, tot, width,   s) {
+    s = sprintf("%-" width "s", free "/" tot)
+    if (tot == 0)          return c("90", s)
+    if (free <= 0)         return c("31", s)
+    if (free < tot / 2)    return c("33", s)
+    return c("32", s)
+}
+
+function statecolor(st, width,   disp, s) {
+    disp = (length(st) > width) ? substr(st, 1, width - 1) "~" : st
+    s = sprintf("%-" width "s", disp)
+    if (st ~ /DOWN|DRAIN|FAIL|NOT_RESPONDING|MAINT|REBOOT|RESERVED|\*/) return c("1;35", s)
+    if (st ~ /ALLOC/)  return c("31", s)
+    if (st ~ /MIX/)    return c("33", s)
+    if (st ~ /IDLE/)   return c("32", s)
+    return s
+}
+
+BEGIN {
+    np = split(part, plist, ",")
+    printf "%s\n", c("1", sprintf("%-12s %-14s %-10s %-13s %-9s %s",
+        "Node", "State", "CPU(F/T)", "Mem(F/T GB)", "GPU(F/T)", "GPU_Type"))
+}
+{
+    # Parse "Key=Value" tokens into f[]
+    split("", f)
+    for (i = 1; i <= NF; i++)
+        if ((p = index($i, "=")) > 0) f[substr($i, 1, p - 1)] = substr($i, p + 1)
+
+    if (part != "") {
+        ok = 0
+        for (i = 1; i <= np; i++)
+            if (plist[i] != "" && index("," f["Partitions"] ",", "," plist[i] ",") > 0) { ok = 1; break }
+        if (!ok) next
+    }
+
+    # GPUs total + type from Gres (handles gpu:4, gpu:a100:4(S:0-1), multiple types)
+    gtot = 0; gtype = ""
+    g = f["Gres"]; gsub(/\([^)]*\)/, "", g)
+    n = split(g, parts, ",")
+    for (i = 1; i <= n; i++) {
+        if (parts[i] !~ /^gpu:/) continue
+        m = split(parts[i], q, ":")
+        gtot += q[m]
+        if (m >= 3 && index("," gtype ",", "," q[2] ",") == 0)
+            gtype = gtype (gtype ? "," : "") q[2]
+    }
+    if (gtot > 0 && gtype == "") { split(f["AvailableFeatures"], af, ","); gtype = af[1] }
+    if (gtot == 0 || gtype == "" || gtype == "(null)") gtype = "-"
+
+    # GPUs allocated: the untyped gres/gpu=N entry in AllocTRES
+    galloc = 0
+    n = split(f["AllocTRES"], parts, ",")
+    for (i = 1; i <= n; i++)
+        if (parts[i] ~ /^gres\/gpu=/) { sub(/^[^=]*=/, "", parts[i]); galloc = parts[i] + 0 }
+
+    cpu_tot = f["CPUTot"] + 0
+    cpu_free = cpu_tot - f["CPUAlloc"]; if (cpu_free < 0) cpu_free = 0
+
+    usable_mem = f["RealMemory"] - (f["MemSpecLimit"] + 0); if (usable_mem < 0) usable_mem = 0
+    mem_tot = int(usable_mem / 1024)
+    mem_free_mb = usable_mem - f["AllocMem"]
+    mem_free = (mem_free_mb > 0) ? int(mem_free_mb / 1024) : 0
+
+    gpu_free = gtot - galloc; if (gpu_free < 0) gpu_free = 0
+
+    # Nodes that will not accept new jobs have nothing free
+    if (f["State"] ~ /DRAIN|DOWN|FAIL|MAINT|REBOOT|NOT_RESPONDING|ALLOCATED|RESERVED|\*/) {
+        cpu_free = 0; mem_free = 0; gpu_free = 0
+    } else if (cpu_free == 0 || mem_free_mb <= 0) {
+        gpu_free = 0
+    }
+
+    printf "%s %s %s %s %s %s\n",
+        c("1", sprintf("%-12s", f["NodeName"])),
+        statecolor(f["State"], 14),
+        usage(cpu_free, cpu_tot, 10),
+        usage(mem_free, mem_tot, 13),
+        usage(gpu_free, gtot, 9),
+        (gtype == "-") ? c("90", "-") : c("36", gtype)
+}'

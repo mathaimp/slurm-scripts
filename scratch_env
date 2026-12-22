@@ -1,0 +1,32 @@
+# Scratch-backed caches. Source this file (do not execute it):
+#   source ~/.local/bin/slurm-scripts/scratch_env
+# Scratch is wiped weekly, so the dirs are recreated on every source.
+
+_scratch_root="${SCRATCH:-/scratch/$USER}"    # set the real path if $SCRATCH isn't defined on this cluster
+
+if [ -d "$(dirname "$_scratch_root")" ] && mkdir -m 700 -p "$_scratch_root" 2>/dev/null && [ -w "$_scratch_root" ]; then
+  chmod 700 "$_scratch_root" 2>/dev/null                # scratch is shared; keep yours private
+  export SCRATCH_ROOT="$_scratch_root"
+  export PIXI_CACHE_DIR="$SCRATCH_ROOT/cache/pixi"      # conda + PyPI packages for pixi
+  export RATTLER_CACHE_DIR="$PIXI_CACHE_DIR"            # older pixi versions read this name
+  export UV_CACHE_DIR="$SCRATCH_ROOT/cache/uv"
+  export PIP_CACHE_DIR="$SCRATCH_ROOT/cache/pip"
+  export HF_HOME="$SCRATCH_ROOT/hf"                     # models + datasets
+  export TORCH_HOME="$SCRATCH_ROOT/cache/torch"
+  export TRITON_CACHE_DIR="$SCRATCH_ROOT/cache/triton"
+  export TORCHINDUCTOR_CACHE_DIR="$SCRATCH_ROOT/cache/torchinductor"
+  export CUDA_CACHE_PATH="$SCRATCH_ROOT/cache/nv"
+  export MPLCONFIGDIR="$SCRATCH_ROOT/cache/matplotlib"
+  export WANDB_CACHE_DIR="$SCRATCH_ROOT/cache/wandb"
+  export WANDB_ARTIFACT_DIR="$SCRATCH_ROOT/cache/wandb-artifacts"
+  mkdir -p "$PIXI_CACHE_DIR" "$UV_CACHE_DIR" "$PIP_CACHE_DIR" "$HF_HOME" \
+           "$TORCH_HOME" "$TRITON_CACHE_DIR" "$TORCHINDUCTOR_CACHE_DIR" \
+           "$CUDA_CACHE_PATH" "$MPLCONFIGDIR" "$WANDB_CACHE_DIR" \
+           "$WANDB_ARTIFACT_DIR" "$SCRATCH_ROOT/pixi-envs"
+fi
+unset _scratch_root
+
+# The HF token stays in home: not wiped, not on shared scratch
+export HF_TOKEN_PATH="$HOME/.cache/huggingface/token"
+# same with trackio
+export TRACKIO_DIR="$HOME/trackio"

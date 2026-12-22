@@ -1,0 +1,111 @@
+#!/bin/bash
+# Efficiency of your finished jobs: how much of the requested CPU, memory and time you actually used.
+# Usage: myeff [days]   (default 7)
+# Red = under 25% used, yellow = under 50%. Low numbers mean you can request less and start sooner.
+# Colors on in a terminal; NO_COLOR=1 / FORCE_COLOR=1 to override.
+
+set -o pipefail
+
+usage() {
+    cat <<'EOF'
+Usage: myeff [days]
+
+Show CPU, memory (MaxRSS/ReqMem), and wall-time utilization for your jobs
+over the last [days] days (default: 7).
+
+Options:
+  -h, --help    Show this help message
+EOF
+}
+
+case ${1:-} in
+    -h|--help) usage; exit 0 ;;
+    -*)        echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+esac
+if (( $# > 1 )); then
+    echo "Error: too many arguments." >&2
+    usage >&2
+    exit 1
+fi
+
+days="${1:-7}"
+if [[ ! $days =~ ^[1-9][0-9]*$ ]]; then
+    echo "Error: days must be a positive whole number, got '$days'" >&2
+    exit 1
+fi
+
+unset SACCT_FORMAT SLURM_TIME_FORMAT
+
+color=0
+{ [ -t 1 ] && [ -z "$NO_COLOR" ]; } || [ -n "$FORCE_COLOR" ] && color=1
+
+out=$(sacct -n -P -u "$USER" -S "now-${days}days" \
+      -o JobID,State,Elapsed,Timelimit,TotalCPU,AllocCPUS,AllocNodes,ReqMem,MaxRSS,AllocTRES,JobName) || exit 1
+
+printf '%s\n' "$out" | awk -F'|' -v color="$color" -v days="$days" '
+function c(code, s) { return color ? "\033[" code "m" s "\033[0m" : s }
+# [D-]HH:MM:SS, MM:SS(.mmm) -> seconds
+function secs(t,   d, n, a) {
+    if (t == "" || t !~ /^[0-9]/) return -1
+    d = 0; if (index(t, "-")) { d = substr(t, 1, index(t, "-") - 1); t = substr(t, index(t, "-") + 1) }
+    sub(/\..*/, "", t); n = split(t, a, ":")
+    if (n == 3) return d * 86400 + a[1] * 3600 + a[2] * 60 + a[3]
+    if (n == 2) return d * 86400 + a[1] * 60 + a[2]
+    return d * 86400 + a[1]
+}
+# 123K / 4000M / 16G / 1T (optional trailing n or c) -> MB
+function mb(s,   u, v) {
+    if (s == "" || s == "0") return 0
+    sub(/[nc]$/, "", s); u = substr(s, length(s)); v = s + 0
+    if (u == "K") return v / 1024; if (u == "M") return v; if (u == "G") return v * 1024; if (u == "T") return v * 1048576
+    return v / 1048576
+}
+function pct(x, width,   s) {
+    if (x < 0) return sprintf("%-" width "s", "---")
+    s = sprintf("%-" width "s", sprintf("%.0f%%", x))
+    return (x < 25) ? c("31", s) : (x < 50) ? c("33", s) : c("32", s)
+}
+function gb(m) { return (m >= 1024) ? sprintf("%.1fG", m / 1024) : sprintf("%.0fM", m) }
+NF >= 11 {
+    id = $1; base = id; sub(/\..*/, "", base)
+    if (id == base) {                       # job allocation line
+        if (!(id in seen)) { seen[id] = 1; order[++n] = id }
+        nm = $11; for (i = 12; i <= NF; i++) nm = nm "|" $i
+        name[id] = nm; st[id] = $2; el[id] = secs($3); tl[id] = secs($4)
+        cpu[id] = secs($5); ncpu[id] = $6 + 0
+        nnodes = ($7 + 0 > 0) ? ($7 + 0) : 1
+        req[id] = mb($8)
+        if ($8 ~ /c$/)      req[id] *= ncpu[id]   # per-CPU format
+        else if ($8 ~ /n$/) req[id] *= nnodes     # per-node format
+        g = $10; gp[id] = "-"
+        if (match(g, /gres\/gpu=[0-9]+/)) gp[id] = substr(g, RSTART + 9, RLENGTH - 9)
+        rss[id] = 0
+    } else if (mb($9) > rss[base]) rss[base] = mb($9)   # step line: keep peak MaxRSS
+}
+END {
+    for (k = 1; k <= n; k++) {
+        id = order[k]; s = st[id]; sub(/ .*/, "", s)
+        if (s == "PENDING") continue
+        if (shown == 0) {
+            printf "%s\n", c("1", sprintf("%-12s %-20s %-11s %-10s %-4s %-5s %-6s %-6s %-15s %s",
+                "JobID", "Name", "State", "Elapsed", "CPUs", "GPUs", "CPU%", "Mem%", "MemUsed/Req", "Time%"))
+        }
+        done = (s != "RUNNING" && el[id] > 0)
+        ce = (done && ncpu[id] > 0) ? 100 * cpu[id] / (el[id] * ncpu[id]) : -1
+        me = (done && req[id] > 0) ? 100 * rss[id] / req[id] : -1
+        te = (el[id] > 0 && tl[id] > 0) ? 100 * el[id] / tl[id] : -1
+        nm = name[id]; if (length(nm) > 20) nm = substr(nm, 1, 19) "~"
+        sc = (s == "COMPLETED") ? "32" : (s == "RUNNING") ? "36" : (s ~ /CANCEL/) ? "33" : "31"
+        mu = done ? gb(rss[id]) "/" gb(req[id]) : "---"
+        e = el[id]; es = (e >= 0) ? sprintf("%d:%02d:%02d", int(e / 3600), int((e % 3600) / 60), e % 60) : "-"
+        printf "%-12s %-20s %s %-10s %-4s %-5s %s %s %-15s %s\n",
+            id, nm, c(sc, sprintf("%-11s", substr(s, 1, 11))), es,
+            ncpu[id], gp[id], pct(ce, 6), pct(me, 6), mu, pct(te, 5)
+        if (ce >= 0) { sc_ += ce; nc++ }
+        if (me >= 0) { sm += me; nm_++ }
+        shown++
+    }
+    if (shown == 0) { print "No jobs in the last " days " day(s)."; exit }
+    printf "%s\n", c("1", sprintf("Average over %d finished job(s): CPU %s  Mem %s", nc,
+        nc ? sprintf("%.0f%%", sc_ / nc) : "---", nm_ ? sprintf("%.0f%%", sm / nm_) : "---"))
+}'

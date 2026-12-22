@@ -1,0 +1,7 @@
+#!/bin/bash
+# Non-interactive GPU/Slurm command runner (agent & scripting counterpart to sint).
+# Delegates to sint --exec so all defaults live in one place (sint).
+# Usage: srun_gpu [options] -- <command> [args...]
+
+PROGDIR=$(dirname "$(realpath "$0")")
+exec bash "$PROGDIR/sint" --exec "$@"

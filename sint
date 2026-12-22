@@ -1,0 +1,474 @@
+#!/bin/bash
+#
+# sint - Slurm interactive sessions, plus shortcuts to the cluster status scripts.
+#
+# Based on csinteractive (C) 2022 Avneesh Mishra
+# https://github.com/TheProjectsGuy/DotFiles - modified and largely rewritten.
+#
+# This program is free software: you can redistribute it and/or modify it
+# under the terms of the GNU General Public License as published by the
+# Free Software Foundation, either version 3 of the License, or (at your
+# option) any later version.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General
+# Public License for more details.
+#
+# You should have received a copy of the GNU General Public License along
+# with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+readonly VERSION="2.0"
+readonly PROGNAME=$(basename "$0")
+readonly PROGDIR=$(dirname "$(realpath "$0")")
+
+# ==== Defaults (edit these) ====
+DEF_PARTITION=u22
+DEF_ACCOUNT="${SLURM_ACCOUNT:-}"   # edit this or export SLURM_ACCOUNT in your shell rc
+DEF_QOS=low
+DEF_CPUS=16
+DEF_GPUS=1
+DEF_NODES=1
+DEF_TIME="6:00:00"           # interactive jobs are capped at 6 h on this cluster
+DEF_JOB_NAME=interactive
+DEF_SHELL=zsh
+STICKY_DAYS=29               # how far back to look for your last node (30+ days fail, so set to 29 or less)
+
+# ==== Output ====
+if { [[ -t 1 ]] && [[ -z $NO_COLOR ]]; } || [[ -n $FORCE_COLOR ]]; then
+    C_INFO=$'\e[1;37m'; C_WARN=$'\e[1;35m'; C_ERR=$'\e[1;31m'; C_CMD=$'\e[0;36m'; C_DIM=$'\e[2;90m'; C_OFF=$'\e[0m'
+fi
+info()  { echo "${C_INFO}$*${C_OFF}"; }
+warn()  { echo "${C_WARN}$*${C_OFF}" >&2; }
+fatal() { echo "${C_ERR}$1${C_OFF}" >&2; exit "${2:-1}"; }
+dim()   { echo "${C_DIM}$*${C_OFF}"; }
+show_cmd() { printf '%s' "$C_CMD"; printf '%q ' "$@"; printf '%s\n' "$C_OFF"; }
+
+need() { command -v "$1" &>/dev/null || fatal "Could not find '$1'" 127; }
+
+# Run one of the helper scripts (node_status, gpu_free, myjobs, myeff, my_scratch),
+# looked up on PATH first, then next to this script.
+run_helper() {
+    local name=$1; shift
+    local cand
+    for cand in "$name" "$name.sh"; do
+        if command -v "$cand" &>/dev/null; then "$cand" "$@"; return; fi
+        if [[ -x "$PROGDIR/$cand" ]];      then "$PROGDIR/$cand" "$@"; return; fi
+    done
+    fatal "Helper '$name' not found on PATH or in $PROGDIR" 127
+}
+
+usage() {
+    cat <<USAGE
+$PROGNAME $VERSION - interactive Slurm sessions, non-interactive runs, and cluster status
+
+Start an interactive session:
+  $PROGNAME [options]
+
+Run a command non-interactively (also available as 'srun_gpu'):
+  $PROGNAME [options] -- <command> [args...]
+  $PROGNAME [options] --bg -- <command> [args...]
+
+Session / run options:
+  -p, --partition P     Partition (use 'all' with -S/-F)   (default: $DEF_PARTITION)
+  -a, --account A       Account                            (default: ${DEF_ACCOUNT:-Slurm default / \$SLURM_ACCOUNT})
+  -q, --qos Q           QOS ('none' or '' to omit)         (default: $DEF_QOS)
+  -c, --cpu N           CPUs                               (default: $DEF_CPUS)
+  -g, --gpu N           GPUs per node, 0 for CPU-only      (default: $DEF_GPUS)
+  -C, --constraint F    Node feature, e.g. GPU type: l40s, a100, rtx6000
+  -N, --nodes N         Nodes                              (default: $DEF_NODES)
+  -t, --time T          Time limit, e.g. 2:00:00           (default: $DEF_TIME)
+  -m, --mem M           Memory per node, e.g. 64G
+      --mem-per-cpu M   Memory per CPU, e.g. 4G
+  -w, --nodelist L      Specific node(s), e.g. node05 or "node[05-06]"
+  -x, --exclude L       Nodes to avoid
+  -l, --last-node       Insist on your last node for this GPU type, even if
+                        it is busy (the job waits for it)
+      --sticky          Prefer your last node (default for interactive sessions)
+      --no-sticky       Do not prefer your last node; let Slurm pick any
+  -r, --reservation R   Reservation
+  -b, --begin T         Start later, e.g. "16:00", "now+1hour"
+  -d, --dependency D    Job dependency, e.g. "afterok:12345"
+  -J, --name NAME       Job name                           (default: $DEF_JOB_NAME / srun_gpu)
+  -s, --shell SH        Shell to start (interactive)       (default: $DEF_SHELL)
+      --bg              Submit command via sbatch instead of blocking srun; prints JOBID= and LOG=
+  -o, --output PATH     Stdout log path (with --bg; default: \$PWD/slurm-%j.out)
+  -e, --error PATH      Stderr log path (with --bg; default: merged with stdout)
+      --no-scratch-env  Do not source scratch_env before running a command
+  -n, --dry-run         Print the command, do not run it
+
+Sticky nodes (scratch is per node):
+  With no -w, interactive $PROGNAME reuses the node you last used for the same
+  GPU type (-C), or your last node in the partition if no -C is given, as long
+  as it has the CPUs, RAM, and GPUs free right now. If it is busy, Slurm picks
+  another node instead (use -l to wait for it). Looks back $STICKY_DAYS days.
+  Non-interactive runs (-- <cmd> / srun_gpu) do not use sticky nodes unless
+  --sticky or -l is given.
+
+Other commands (run and exit):
+      --attach JOBID    Open another shell inside a running job of yours
+  -M, --queue-me        Your jobs                          (myjobs)
+  -S, --status          Per-node CPU/mem/GPU availability  (node_status)
+  -F, --free            Free GPUs by type in the partition (gpu_free)
+  -E, --eff [DAYS]      Efficiency of your recent jobs     (myeff, default 7 days)
+  -L, --scratch [DAYS]  Recent nodes & scratch age         (my_scratch, default 14 days)
+  -i, --node-info L     Status of specific node(s)
+  -j, --job-info ID     Details of one job
+  -v, --version         Show version
+  -h, --help            This help
+
+Examples:
+  $PROGNAME                                   1 GPU, $DEF_CPUS CPUs, $DEF_TIME on $DEF_PARTITION
+  $PROGNAME -C l40s                           any free L40S
+  $PROGNAME -g 2 -c 24 -C a100                2 A100s
+  $PROGNAME -g 0 -c 8                         CPU only
+  $PROGNAME -l -n                             show the command for your last node, do not run
+  $PROGNAME -t 0:15:00 -- python test.py      non-interactive GPU run (or: srun_gpu ...)
+  $PROGNAME --bg -J train -- python train.py  background sbatch run (prints JOBID= and LOG=)
+USAGE
+}
+
+# ==== Parse options ====
+PARTITION=$DEF_PARTITION; ACCOUNT=$DEF_ACCOUNT; QOS=$DEF_QOS
+CPUS=$DEF_CPUS; GPUS=$DEF_GPUS; NODES=$DEF_NODES; TIME=$DEF_TIME
+JOB_NAME=$DEF_JOB_NAME; SHELL_NAME=$DEF_SHELL
+CONSTRAINT=""; MEM=""; MEM_PER_CPU=""; NODELIST=""; EXCLUDE=""; RESERVATION=""; BEGIN=""; DEPENDENCY=""
+OUT_LOG=""; ERR_LOG=""
+DRY_RUN=false; LAST_NODE=false; STICKY=true; STICKY_SET=false; PARTITION_SET=false; JOB_NAME_SET=false
+EXEC_MODE=false; BG=false; USE_SCRATCH_ENV=true
+ACTION=""; ACTION_ARG=""
+CMD=()
+
+is_int()  { [[ $1 =~ ^[0-9]+$ ]] || fatal "$2 must be a whole number, got '$1'"; }
+needarg() { [[ -n $2 ]] || fatal "Option $1 needs a value"; }
+
+while (( $# )); do
+    opt=$1; shift
+    case $opt in
+        -h|--help)        usage; exit 0 ;;
+        -v|--version)     info "$PROGNAME $VERSION"; exit 0 ;;
+        --exec)           EXEC_MODE=true ;;
+        -p|--partition)   needarg "$opt" "$1"; PARTITION=$1; PARTITION_SET=true; shift ;;
+        -a|--account)     needarg "$opt" "$1"; ACCOUNT=$1; shift ;;
+        -q|--qos)         (( $# >= 1 )) || fatal "Option $opt needs a value"
+                          if [[ ${1,,} == none || -z $1 ]]; then QOS=""; else QOS=$1; fi
+                          shift ;;
+        -c|--cpu)         needarg "$opt" "$1"; is_int "$1" "$opt"; CPUS=$1; shift ;;
+        -g|--gpu)         needarg "$opt" "$1"; is_int "$1" "$opt"; GPUS=$1; shift ;;
+        -C|--constraint)  needarg "$opt" "$1"; CONSTRAINT=$1; shift ;;
+        -N|--nodes)       needarg "$opt" "$1"; is_int "$1" "$opt"; NODES=$1; shift ;;
+        -t|--time)        needarg "$opt" "$1"; TIME=$1; shift ;;
+        -m|--mem)         needarg "$opt" "$1"; MEM=$1; shift ;;
+        --mem-per-cpu)    needarg "$opt" "$1"; MEM_PER_CPU=$1; shift ;;
+        -w|--nodelist)    needarg "$opt" "$1"; NODELIST=$1; shift ;;
+        -x|--exclude)     needarg "$opt" "$1"; EXCLUDE=$1; shift ;;
+        -l|--last-node)   LAST_NODE=true ;;
+        --sticky)         STICKY=true; STICKY_SET=true ;;
+        --no-sticky)      STICKY=false; STICKY_SET=true ;;
+        -r|--reservation) needarg "$opt" "$1"; RESERVATION=$1; shift ;;
+        -b|--begin)       needarg "$opt" "$1"; BEGIN=$1; shift ;;
+        -d|--dependency)  needarg "$opt" "$1"; DEPENDENCY=$1; shift ;;
+        -J|--name)        needarg "$opt" "$1"; JOB_NAME=$1; JOB_NAME_SET=true; shift ;;
+        -s|--shell)       needarg "$opt" "$1"; SHELL_NAME=$1; shift ;;
+        --bg)             BG=true; EXEC_MODE=true ;;
+        -o|--output)      needarg "$opt" "$1"; OUT_LOG=$1; shift ;;
+        -e|--error)       needarg "$opt" "$1"; ERR_LOG=$1; shift ;;
+        --no-scratch-env) USE_SCRATCH_ENV=false ;;
+        -n|--dry-run)     DRY_RUN=true ;;
+        --attach)         needarg "$opt" "$1"; ACTION=attach; ACTION_ARG=$1; shift ;;
+        -M|--queue-me)    ACTION=queue ;;
+        -S|--status)      ACTION=status ;;
+        -F|--free)        ACTION=free ;;
+        -E|--eff)         ACTION=eff
+                          if [[ $1 =~ ^[0-9]+$ ]]; then ACTION_ARG=$1; shift; fi ;;
+        -L|--scratch)     ACTION=scratch
+                          if [[ $1 =~ ^[0-9]+$ ]]; then ACTION_ARG=$1; shift; fi ;;
+        -i|--node-info)   needarg "$opt" "$1"; ACTION=nodeinfo; ACTION_ARG=$1; shift ;;
+        -j|--job-info)    needarg "$opt" "$1"; ACTION=jobinfo; ACTION_ARG=$1; shift ;;
+        --)               EXEC_MODE=true; CMD=("$@"); break ;;
+        -*)               warn "Unknown option: $opt"; echo "Run '$PROGNAME --help' for options." >&2; exit 1 ;;
+        *)
+            if $EXEC_MODE; then
+                CMD=("$opt" "$@"); break
+            fi
+            warn "Unknown option: $opt (use '--' before a command)"; echo "Run '$PROGNAME --help' for options." >&2; exit 1 ;;
+    esac
+done
+
+# ==== Other commands ====
+case $ACTION in
+    queue)  run_helper myjobs; exit ;;
+    status)
+        if $PARTITION_SET && [[ ${PARTITION,,} != all ]]; then
+            run_helper node_status "$PARTITION"
+        else
+            run_helper node_status
+        fi
+        exit ;;
+    free)
+        if [[ ${PARTITION,,} == all ]]; then
+            run_helper gpu_free
+        else
+            run_helper gpu_free "$PARTITION"
+        fi
+        exit ;;
+    eff)     run_helper myeff ${ACTION_ARG:+"$ACTION_ARG"}; exit ;;
+    scratch) run_helper my_scratch ${ACTION_ARG:+"$ACTION_ARG"}; exit ;;
+    attach)
+        need srun
+        cmd=(srun --overlap --jobid "$ACTION_ARG" --pty "$(command -v "$SHELL_NAME" || command -v bash)" -l)
+        show_cmd "${cmd[@]}"
+        $DRY_RUN || exec "${cmd[@]}"
+        exit 0 ;;
+    nodeinfo)
+        need scontrol
+        nodes=$(scontrol show hostnames "$ACTION_ARG") || exit 1
+        [[ -t 1 ]] && export FORCE_COLOR=1
+        run_helper node_status | awk -v list="$nodes" '
+            BEGIN { n = split(list, a, "\n"); for (i = 1; i <= n; i++) want[a[i]] = 1 }
+            NR == 1 { print; next }
+            { name = $1; gsub(/\033\[[0-9;]*m/, "", name); if (name in want) print }'
+        if command -v pestat &>/dev/null; then
+            echo; pestat -w "$ACTION_ARG"
+        elif [[ -x "$PROGDIR/pestat" ]]; then
+            echo; "$PROGDIR/pestat" -w "$ACTION_ARG"
+        fi
+        exit 0 ;;
+    jobinfo)
+        need scontrol
+        scontrol show job -d "$ACTION_ARG"
+        if command -v sacct &>/dev/null; then
+            sacct -j "$ACTION_ARG" -o JobID,JobName%20,State,Elapsed,AllocCPUS,MaxRSS,AllocTRES%50
+        fi
+        if command -v seff &>/dev/null; then echo; seff "$ACTION_ARG"; fi
+        exit 0 ;;
+esac
+
+# ==== Interactive session or non-interactive run ====
+[[ ${PARTITION,,} == all ]] && fatal "'-p all' can only be used with -S or -F"
+[[ -n $MEM && -n $MEM_PER_CPU ]] && fatal "Cannot specify both -m/--mem and --mem-per-cpu"
+if ! $BG && [[ -n $OUT_LOG || -n $ERR_LOG ]]; then
+    fatal "-o/--output and -e/--error can only be used with --bg"
+fi
+if $EXEC_MODE; then
+    (( ${#CMD[@]} > 0 )) || fatal "No command provided. Usage: srun_gpu [options] -- <command> [args...]"
+    $STICKY_SET || STICKY=false
+    $JOB_NAME_SET || JOB_NAME=srun_gpu
+else
+    need salloc; need srun
+    SHELL_PATH=$(command -v "$SHELL_NAME") || { warn "Shell '$SHELL_NAME' not found, using bash"; SHELL_PATH=$(command -v bash); }
+fi
+
+# Find the node you most recently used that matches this request
+# (same GPU type if -C is given, and in the partition), and whether it
+# has enough CPUs, memory, and GPUs free right now.
+# Prints: "<node> <fits|busy|excluded>", or nothing if there is no such node.
+last_node_for_request() {
+    need sacct; need scontrol
+    local recent excl=""
+    # Single-node jobs only, oldest first; running jobs count too
+    recent=$(sacct -X -n -u "$USER" -S "now-${STICKY_DAYS}days" -o NodeList%200 |
+             awk '$1 != "" && $1 !~ /[\[,]|None/ { print $1 }')
+    [[ -n $recent ]] || return 0
+    if [[ -n $EXCLUDE ]]; then
+        excl=$(scontrol show hostnames "$EXCLUDE" 2>/dev/null) || excl=$EXCLUDE
+    fi
+    scontrol show node -o | awk -v recent="$recent" -v want="$CONSTRAINT" \
+        -v part="$PARTITION" -v cpus="$CPUS" -v gpus="$GPUS" \
+        -v mem="$MEM" -v mem_cpu="$MEM_PER_CPU" -v excl="$excl" \
+        -v has_resv="$RESERVATION" '
+    function to_mb(s,    u, v) {
+        if (s == "") return 0
+        u = toupper(substr(s, length(s)))
+        v = s + 0
+        if (u == "K") return v / 1024
+        if (u == "M") return v
+        if (u == "G") return v * 1024
+        if (u == "T") return v * 1048576
+        return v
+    }
+    function match_constraint(fstr, expr,    nb, b, branches, nt, t, terms, all_ok) {
+        if (expr == "") return 1
+        nb = split(expr, branches, "|")
+        for (b = 1; b <= nb; b++) {
+            if (branches[b] == "") continue
+            nt = split(branches[b], terms, /[&,]/)
+            all_ok = 1
+            for (t = 1; t <= nt; t++) {
+                if (terms[t] == "") continue
+                if (index(fstr, "," terms[t] ",") == 0) { all_ok = 0; break }
+            }
+            if (all_ok) return 1
+        }
+        return 0
+    }
+    BEGIN {
+        ne = split(excl, el, /[\n,]/)
+        for (i = 1; i <= ne; i++) if (el[i] != "") excluded[el[i]] = 1
+        need_full_mem = (mem == "0")
+        req_mb = (mem != "" && mem != "0") ? to_mb(mem) : (mem_cpu != "" ? to_mb(mem_cpu) * cpus : 0)
+    }
+    {
+        split("", f)
+        for (i = 1; i <= NF; i++)
+            if ((p = index($i, "=")) > 0) f[substr($i, 1, p - 1)] = substr($i, p + 1)
+        nd = f["NodeName"]
+        feat[nd] = "," f["AvailableFeatures"] ","
+        parts[nd] = "," f["Partitions"] ","
+        bad[nd] = (f["State"] ~ /DRAIN|DOWN|FAIL|MAINT|REBOOT|NOT_RESPONDING|ALLOCATED|\*/ || (has_resv == "" && f["State"] ~ /RESERVED/))
+        cfree[nd] = f["CPUTot"] - f["CPUAlloc"]
+        malloc_[nd] = f["AllocMem"] + 0
+        mfree[nd] = f["RealMemory"] - (f["MemSpecLimit"] + 0) - malloc_[nd]
+        gt = 0; g = f["Gres"]; gsub(/\([^)]*\)/, "", g)
+        n = split(g, gp, ",")
+        for (i = 1; i <= n; i++) if (gp[i] ~ /^gpu:/) { m = split(gp[i], q, ":"); gt += q[m] }
+        ga = 0; n = split(f["AllocTRES"], tp, ",")
+        for (i = 1; i <= n; i++) if (tp[i] ~ /^gres\/gpu=/) { v = tp[i]; sub(/^[^=]*=/, "", v); ga = v + 0 }
+        gfree[nd] = gt - ga
+    }
+    END {
+        n = split(recent, r, "\n")
+        np = split(part, pl, ",")
+        for (k = n; k >= 1; k--) {               # newest first
+            nd = r[k]
+            if (!(nd in feat)) continue
+            ok = 0; for (i = 1; i <= np; i++) if (index(parts[nd], "," pl[i] ",")) ok = 1
+            if (!ok) continue
+            if (!match_constraint(feat[nd], want)) continue
+            if (nd in excluded) {
+                print nd, "excluded"
+                exit
+            }
+            mem_ok = need_full_mem ? (malloc_[nd] == 0) : (req_mb > 0 ? (mfree[nd] >= req_mb) : (mfree[nd] > 0))
+            fits = (!bad[nd] && cfree[nd] >= cpus && gfree[nd] >= gpus && mem_ok)
+            print nd, (fits ? "fits" : "busy")
+            exit
+        }
+    }'
+}
+
+if [[ -z $NODELIST ]] && (( NODES == 1 )) && { $LAST_NODE || $STICKY; }; then
+    if [[ $CONSTRAINT =~ [()\[\]*~] ]]; then
+        $LAST_NODE && fatal "Cannot combine -l with complex constraint '$CONSTRAINT'"
+        dim "Complex constraint '$CONSTRAINT'; letting Slurm choose."
+    else
+        what=${CONSTRAINT:+"$CONSTRAINT node"}; what=${what:-"node in $PARTITION"}
+        read -r last_node last_state <<< "$(last_node_for_request)"
+        if [[ -z $last_node ]]; then
+            $LAST_NODE && fatal "No $what used in the last $STICKY_DAYS days"
+            dim "No recent $what found; letting Slurm choose."
+        elif [[ $last_state == excluded ]]; then
+            if $LAST_NODE; then
+                fatal "Previously used $last_node, but you have currently excluded it."
+            else
+                warn "Previously used $last_node, but you have currently excluded it; letting Slurm choose."
+            fi
+        elif [[ $last_state == fits ]]; then
+            NODELIST=$last_node
+            dim "Reusing $last_node (your last $what) - it has the resources free now."
+        elif $LAST_NODE; then
+            NODELIST=$last_node
+            warn "Your last $what, $last_node, is busy or unavailable - the job will wait for it."
+        else
+            dim "Your last $what, $last_node, is busy; letting Slurm choose. Use -l to wait for it."
+        fi
+    fi
+elif $LAST_NODE && [[ -n $NODELIST ]]; then
+    warn "-l ignored because -w was given"
+fi
+
+# One task with N CPUs per node; GPUs are per node
+common_args=(-p "$PARTITION" -J "$JOB_NAME" -t "$TIME"
+             -N "$NODES" --ntasks-per-node=1 -c "$CPUS")
+[[ -n $ACCOUNT ]]      && common_args+=(-A "$ACCOUNT")
+[[ -n $QOS ]]          && common_args+=(--qos="$QOS")
+(( GPUS > 0 ))         && common_args+=(--gres=gpu:"$GPUS")
+[[ -n $CONSTRAINT ]]   && common_args+=(--constraint="$CONSTRAINT")
+[[ -n $MEM ]]          && common_args+=(--mem="$MEM")
+[[ -n $MEM_PER_CPU ]]  && common_args+=(--mem-per-cpu="$MEM_PER_CPU")
+[[ -n $NODELIST ]]     && common_args+=(-w "$NODELIST")
+[[ -n $EXCLUDE ]]      && common_args+=(-x "$EXCLUDE")
+[[ -n $RESERVATION ]]  && common_args+=(--reservation="$RESERVATION")
+[[ -n $BEGIN ]]        && common_args+=(--begin="$BEGIN")
+[[ -n $DEPENDENCY ]]   && common_args+=(--dependency="$DEPENDENCY")
+
+if $EXEC_MODE; then
+    SCRATCH_ENV=""
+    if $USE_SCRATCH_ENV; then
+        if [[ -f "$PROGDIR/scratch_env" ]]; then
+            SCRATCH_ENV="$PROGDIR/scratch_env"
+        elif [[ -f "$HOME/.local/bin/scratch_env" ]]; then
+            SCRATCH_ENV="$HOME/.local/bin/scratch_env"
+        fi
+    fi
+
+    if $BG; then
+        need sbatch
+        log_tpl=${OUT_LOG:-"$PWD/slurm-%j.out"}
+        sbatch_cmd=(sbatch --parsable "${common_args[@]}" -o "$log_tpl")
+        [[ -n $ERR_LOG ]] && sbatch_cmd+=(-e "$ERR_LOG")
+
+        cmd_quoted=$(printf '%q ' "${CMD[@]}")
+        script=$'#!/bin/bash\nset -euo pipefail\n'
+        if [[ -n $SCRATCH_ENV ]]; then
+            script+="source $(printf '%q' "$SCRATCH_ENV")"$'\n'
+        fi
+        script+="exec ${cmd_quoted}"$'\n'
+
+        if $DRY_RUN; then
+            show_cmd "${sbatch_cmd[@]}"
+            dim "--- batch script ---"
+            printf '%s' "$script"
+            exit 0
+        fi
+
+        raw_id=$("${sbatch_cmd[@]}" <<< "$script") || exit $?
+        jobid=${raw_id%%;*}
+        resolved_log=${log_tpl//%j/$jobid}
+        resolved_log=${resolved_log//%x/$JOB_NAME}
+        echo "JOBID=$jobid"
+        echo "LOG=$resolved_log"
+        if [[ -n $ERR_LOG ]]; then
+            resolved_err=${ERR_LOG//%j/$jobid}
+            resolved_err=${resolved_err//%x/$JOB_NAME}
+            echo "ERR=$resolved_err"
+        fi
+        exit 0
+    else
+        need srun
+        if [[ -n ${SLURM_JOB_ID:-} ]]; then
+            warn "Already inside Slurm job $SLURM_JOB_ID; srun will run as a step in this allocation."
+        fi
+        if [[ -n $SCRATCH_ENV ]]; then
+            exec_cmd=(srun "${common_args[@]}" bash -c 'source "$1"; shift; exec "$@"' _ "$SCRATCH_ENV" "${CMD[@]}")
+        else
+            exec_cmd=(srun "${common_args[@]}" "${CMD[@]}")
+        fi
+        if $DRY_RUN; then
+            show_cmd "${exec_cmd[@]}"
+            exit 0
+        fi
+        exec "${exec_cmd[@]}"
+    fi
+fi
+
+# Interactive session: the shell runs as a single step on the first node, with all of the job's
+# CPUs, memory and GPUs on that node (passed explicitly, since newer Slurm
+# versions do not hand everything to steps automatically).
+salloc_cmd=(salloc "${common_args[@]}")
+srun_cmd=(srun -N 1 -n 1 -c "$CPUS" --mem=0 --cpu-bind=no --pty)
+(( GPUS > 0 )) && srun_cmd+=(--gres=gpu:"$GPUS")
+srun_cmd+=("$SHELL_PATH" -l)
+
+show_cmd "${salloc_cmd[@]}" "${srun_cmd[@]}"
+if $DRY_RUN; then dim "Dry run, not starting."; exit 0; fi
+
+info "Submitted: $(date '+%a %d %b %H:%M:%S')"
+SECONDS=0
+"${salloc_cmd[@]}" "${srun_cmd[@]}"
+rc=$?
+dur=$SECONDS
+info "Ended:     $(date '+%a %d %b %H:%M:%S')  (elapsed incl. queue: $(printf '%d:%02d:%02d' $((dur/3600)) $((dur%3600/60)) $((dur%60))))"
+(( rc != 0 )) && warn "Session exited with status $rc"
+exit $rc
+

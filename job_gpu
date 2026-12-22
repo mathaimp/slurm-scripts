@@ -1,0 +1,108 @@
+#!/bin/bash
+# Run nvidia-smi inside a running Slurm job via srun --overlap.
+# Usage: job_gpu [-w] [-i sec] [-c] [jobid]
+# If jobid is omitted and you have exactly one running GPU job, it is chosen automatically.
+
+set -o pipefail
+
+usage() {
+    cat <<'EOF'
+Usage: job_gpu [options] [jobid]
+
+Inspect live GPU usage of a running Slurm job using srun --overlap + nvidia-smi.
+If no jobid is given and you have a single running GPU job, it is selected automatically.
+
+Options:
+  -w, --watch         Refresh live (every 2s, or use --watch=SEC / -i SEC)
+  -i, --interval SEC  Refresh every SEC seconds (implies -w)
+  -c, --compact       Compact CSV summary (index, name, util%, mem, temp, power)
+  -h, --help          Show this help message
+EOF
+}
+
+WATCH=""
+COMPACT=false
+JOBID=""
+
+while (( $# )); do
+    case $1 in
+        -h|--help)    usage; exit 0 ;;
+        -c|--compact) COMPACT=true; shift ;;
+        -w|--watch)   WATCH=${WATCH:-2}; shift ;;
+        -w=*|--watch=*)
+            val=${1#*=}
+            [[ $val =~ ^[1-9][0-9]*$ ]] || { echo "Error: watch interval must be a positive integer." >&2; exit 1; }
+            WATCH=$val; shift ;;
+        -i|--interval)
+            shift
+            [[ ${1:-} =~ ^[1-9][0-9]*$ ]] || { echo "Error: -i requires a positive integer." >&2; exit 1; }
+            WATCH=$1; shift ;;
+        --) shift; break ;;
+        -*) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+        *)
+            if [[ -n $JOBID ]]; then
+                echo "Error: too many arguments." >&2; usage >&2; exit 1
+            fi
+            JOBID=$1; shift ;;
+    esac
+done
+if (( $# > 0 )); then
+    if [[ -n $JOBID || $# -gt 1 ]]; then
+        echo "Error: too many arguments." >&2; usage >&2; exit 1
+    fi
+    JOBID=$1
+fi
+
+unset SQUEUE_FORMAT
+
+for cmd in squeue srun; do
+    command -v "$cmd" &>/dev/null || { echo "Error: '$cmd' not found on PATH." >&2; exit 127; }
+done
+
+if [[ -z $JOBID ]]; then
+    running=$(squeue --me -h -t R -O "JobID:|,NumNodes:|,tres-alloc:|,NodeList:|,Name:") || exit 1
+    gpu_jobs=()
+    while IFS='|' read -r jid nnodes tres nlist jname; do
+        [[ -z $jid ]] && continue
+        if [[ $tres == *gres/gpu* ]]; then
+            gpu_jobs+=("${jid}|${nnodes}|${nlist}|${jname}")
+        fi
+    done <<< "$running"
+
+    if (( ${#gpu_jobs[@]} == 0 )); then
+        echo "No running GPU jobs found." >&2
+        exit 1
+    elif (( ${#gpu_jobs[@]} > 1 )); then
+        echo "Multiple running GPU jobs found — specify a JobID:" >&2
+        printf '  %-12s %-16s %s\n' "JobID" "Nodes" "Name" >&2
+        for entry in "${gpu_jobs[@]}"; do
+            IFS='|' read -r jid _ nlist jname <<< "$entry"
+            printf '  %-12s %-16s %s\n' "$jid" "$nlist" "$jname" >&2
+        done
+        exit 1
+    fi
+    IFS='|' read -r JOBID NNODES NODELIST JOBNAME <<< "${gpu_jobs[0]}"
+    echo "Job $JOBID ($JOBNAME) on $NODELIST:" >&2
+else
+    info=$(squeue -j "$JOBID" -h -t R -O "JobID:|,NumNodes:|,NodeList:|,Name:" 2>/dev/null) || true
+    if [[ -z $info ]]; then
+        echo "Error: job '$JOBID' is not currently running." >&2
+        exit 1
+    fi
+    IFS='|' read -r JOBID NNODES NODELIST JOBNAME <<< "$(head -n 1 <<< "$info")"
+fi
+
+nvsmi=(nvidia-smi)
+if $COMPACT; then
+    nvsmi+=(--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv)
+fi
+if [[ -n $WATCH ]]; then
+    nvsmi+=(-l "$WATCH")
+fi
+
+srun_args=(srun --overlap --jobid="$JOBID")
+if [[ ${NNODES:-1} =~ ^[0-9]+$ ]] && (( NNODES > 1 )); then
+    srun_args+=(-N "$NNODES" --ntasks="$NNODES" --ntasks-per-node=1 -l)
+fi
+
+exec "${srun_args[@]}" "${nvsmi[@]}"

@@ -1,0 +1,516 @@
+#!/usr/bin/env bash
+
+# Prints a Slurm cluster status with 1 line per node/partition and job info
+# Author: Ole.H.Nielsen@fysik.dtu.dk
+# Homepage: https://github.com/OleHolmNielsen/Slurm_tools/
+my_version="pestat Github version"
+
+#####################################################################################
+# CONFIGURE these lines for your site
+
+prefix=""				# Directory of the Slurm commands, if they are not in the PATH
+jobgracetime=900			# Job grace time (seconds) before we may flag the node
+PESTAT_GLOBAL_CONFIG=/etc/pestat.conf	# Global configuration file
+PESTAT_CONFIG=$HOME/.pestat.conf	# Per-user configuration file
+# Node states omitted by the -d flag (separated by spaces):
+statedown="down down~ idle~ alloc# drain drng resv maint boot"
+
+#####################################################################################
+# Default settings.  They may be overridden by the configuration files and command options.
+
+flaglevel=-1		# Flag nodes: 1 = RED and MAGENTA nodes, 2 = RED nodes only (-f/-F)
+free_mem_less=-1	# Print only nodes with free memory less than this (MB) (-m)
+free_mem_more=-1	# Print only nodes with free memory more than this (MB) (-M)
+cpuload_delta1=4.0	# CPU load delta from ideal load (RED)
+cpuload_delta2=2.0	# CPU load delta from ideal load (MAGENTA)
+cpuload_blink=1.5	# CPU load factor above the ideal load (BLINKING RED)
+memory_thres1=0.1	# Fraction of memory which is free (RED)
+memory_thres2=0.2	# Fraction of memory which is free (MAGENTA)
+colors=1		# Colored output
+printallnodes=1		# Print all nodes (set to 0 by the -f/-F/-m/-M filters)
+uniquenodes=1		# Print nodes in multiple partitions only once
+omitdown=0		# Omit nodes with states in $statedown (-d)
+printgres=0		# Print GRES after each JobID (-G)
+printaccount=0		# Print User(Account) after each JobID (-a)
+printjobname=0		# Print JobName after each JobID (-N)
+printjobstarttime=0	# Print job StartTime after each JobID (-S)
+printjobendtime=0	# Print job EndTime after each JobID (-E)
+printtimeused=0		# Print job TimeUsed after each JobID (-T)
+username=""		# Select a single user (-u)
+groupname=""		# Select a UNIX group (-g)
+accountlist=""		# Select Slurm accounts (-A)
+qoslist=""		# Select Slurm QOSes (-q)
+reservationlist=""	# Select node reservations (-R)
+
+# Options passed on to sinfo:
+partition=""		# -p partition
+all_partitions=""	# --all (also hidden and unavailable partitions)
+hostlist=""		# -n hostlist
+statelist=""		# --states statelist
+
+# Custom squeue and Slurm time formats would mess up the output formatting
+unset SQUEUE_FORMAT SLURM_TIME_FORMAT
+
+# Turn colors off when the output is not a terminal (the -C flag overrides this)
+[[ -t 1 ]] || colors=0
+
+# Read the global and then the per-user configuration files
+[[ -s $PESTAT_GLOBAL_CONFIG ]] && source "$PESTAT_GLOBAL_CONFIG"
+[[ -s $PESTAT_CONFIG ]] && source "$PESTAT_CONFIG"
+
+# The Slurm commands are found in the PATH, or in the directory given by prefix
+[[ -n $prefix ]] && PATH=$prefix:$PATH
+
+#####################################################################################
+# Functions
+
+usage()
+{
+	cat <<EOF
+Usage: pestat [-p partition(s)] [-P] [-u username] [-g groupname] [-A accountname] [-a]
+	[-q qoslist] [-s/-t statelist] [-n/-w hostlist] [-j joblist] [-G] [-N]
+	[-f | -F | -m free_mem | -M free_mem ] [-1|-2] [-d] [-S] [-E] [-T] [-C|-c] [-V] [-h]
+where:
+	-p partition: Select only partion <partition>
+	-P: Include all partitions, including hidden and unavailable ones
+	-u username: Print only jobs of a single user <username>
+	-g groupname: Print only users in UNIX group <groupname>
+	-A accountname: Print only jobs in Slurm account <accountname>
+	-a: Print User(Account) information after each JobID
+	-q qoslist: Print only QOS in the qoslist <qoslist>
+	-R reservationlist: Print only node reservations <reservationlist>
+	-s|-t statelist: Print only nodes with state in <statelist>
+	-n|-w hostlist: Print only nodes in hostlist
+	-j joblist: Print only nodes in job <joblist>
+	-G: Print GRES (Generic Resources) in addition to JobID
+	-N: Print JobName in addition to JobID
+	-f: Print only nodes that are flagged by * (unexpected load etc.)
+	-F: Like -f, but only nodes flagged in RED are printed.
+	-m free_mem: Print only nodes with free memory LESS than free_mem MB
+	-M free_mem: Print only nodes with free memory GREATER than free_mem MB (under-utilized)
+	-d: Omit nodes with states: $statedown
+	-1: Default: Only 1 line per node (unique nodes in multiple partitions are printed once only)
+	-2: 2..N lines per node which participates in multiple partitions
+	-S: Job StartTime is printed after each JobID/user
+	-E: Job EndTime is printed after each JobID/user
+	-T: Job TimeUsed is printed after each JobID/user
+	-C: Color output is forced ON
+	-c: Color output is forced OFF
+	-h: Print this help information
+	-V: Version information
+
+Global configuration file for pestat: $PESTAT_GLOBAL_CONFIG
+Per-user configuration file for pestat: $PESTAT_CONFIG
+EOF
+}
+
+# sinfo lists a node once per partition, but in a random partition order.
+# Sort each node's lines so that the default partition (marked by "*") comes first and the
+# others follow alphabetically, keeping the order of the nodes.  The first line of each node
+# is the one printed by default (option -1), so this makes the output reproducible.
+sort_partitions()
+{
+	awk '$1 != prev { group++; prev = $1 } { print group, ($2 ~ /\*$/ ? 0 : 1), $0 }' |
+		LC_ALL=C sort -k1,1n -k2,2n -k4,4 | cut -d' ' -f3-
+}
+
+# Print an error message and exit
+die()
+{
+	echo "ERROR: $*"
+	exit 1
+}
+
+command -v sinfo > /dev/null || die "The Slurm commands were not found: Set prefix in $PESTAT_GLOBAL_CONFIG"
+
+#####################################################################################
+# Parse command options
+
+while getopts "p:Pu:g:A:q:s:t:n:j:w:m:M:R:aCcdhVFf12SETNG" option; do
+	case $option in
+	p)	partition="-p $OPTARG"
+		echo "Print only nodes in partition $OPTARG"
+		;;
+	P)	all_partitions="--all"
+		;;
+	u)	username=${OPTARG%%,*}	# Keep only the 1st username in a comma-separated list
+		if [[ -n $(sacctmgr -p -n show assoc where users=$username) ]]; then
+			echo "Select a single Slurm user: $username"
+		else
+			# An incorrectly configured Slurm database may not contain user associations
+			echo "Warning: No Slurm association found in the database for username $username"
+		fi
+		;;
+	g)	groupname=$OPTARG
+		getent group "$groupname" > /dev/null || die "Unknown UNIX group $groupname"
+		echo "Print only users in UNIX group $groupname"
+		;;
+	A)	accountlist=$OPTARG
+		[[ -n $(sacctmgr -n -p show account $accountlist) ]] ||
+			die "Unknown Slurm account $accountlist (list all accounts by: sacctmgr show account)"
+		echo "Select only Slurm account=$accountlist"
+		;;
+	a)	printaccount=1
+		echo "Print User(Account) after each JobID"
+		;;
+	q)	qoslist=$OPTARG
+		[[ -n $(sacctmgr -n -p show qos $qoslist) ]] ||
+			die "Unknown QOS $qoslist (list all QOSes by: sacctmgr show qos)"
+		echo "Select only QOS=$qoslist"
+		;;
+	s|t)	statelist="--states $OPTARG"
+		echo "Select only nodes with state=$OPTARG"
+		;;
+	R)	reservationlist=$OPTARG
+		echo "Select only nodes with reservation=$OPTARG"
+		;;
+	n|w)	hostlist="-n $OPTARG"
+		echo "Select only nodes in hostlist=$OPTARG"
+		;;
+	d)	omitdown=1
+		echo "Omit nodes with states: $statedown"
+		;;
+	j)	# Select the nodes on which the jobs in joblist are running
+		jobnodes=$(squeue -j "$OPTARG" -t running -h -O NodeList: 2>/dev/null | paste -sd, -)
+		[[ -n $jobnodes ]] || die "Jobs in the list $OPTARG are not running in the current Slurm queue"
+		hostlist="-n $jobnodes"
+		echo "Select only nodes with jobs in joblist=$OPTARG"
+		;;
+	G)	printgres=1
+		echo "GPU GRES (Generic Resource) is printed after each JobID"
+		;;
+	N)	printjobname=1
+		echo "JobName is printed after each JobID"
+		;;
+	f)	flaglevel=1
+		echo "Print only nodes that are flagged by * (RED and MAGENTA nodes)"
+		;;
+	F)	flaglevel=2
+		echo "Print only nodes that are flagged by * (RED nodes)"
+		;;
+	m)	free_mem_less=$OPTARG
+		echo "Select only nodes with free memory LESS than $free_mem_less MB"
+		;;
+	M)	free_mem_more=$OPTARG
+		echo "Select only nodes with free memory GREATER than $free_mem_more MB"
+		;;
+	1)	uniquenodes=1
+		echo "Only 1 line per node (Unique nodes in multiple partitions are printed once only)"
+		;;
+	2)	uniquenodes=0
+		echo "2..N lines per node which participates in multiple partitions"
+		;;
+	S)	printjobstarttime=1
+		echo "Job StartTime is printed after each JobID/user"
+		;;
+	E)	printjobendtime=1
+		echo "Job EndTime is printed after each JobID/user"
+		;;
+	T)	printtimeused=1
+		echo "Job TimeUsed is printed after each JobID/user"
+		;;
+	C)	colors=1
+		echo "Force colors ON in output"
+		;;
+	c)	colors=0
+		echo "Force colors OFF in output"
+		;;
+	V)	echo "$my_version"
+		exit 1
+		;;
+	*)	usage
+		exit 1
+		;;
+	esac
+done
+
+# Test for extraneous command line arguments
+shift $((OPTIND-1))
+if (( $# > 0 )); then
+	echo "ERROR: Too many command line arguments: $*"
+	usage
+	exit 1
+fi
+
+# The node filters -f/-F, -m and -M are mutually exclusive
+nfilters=$(( (flaglevel > 0) + (free_mem_less >= 0) + (free_mem_more >= 0) ))
+(( nfilters > 1 )) && die "The -f -m -M flags are mutually exclusive"
+(( nfilters > 0 )) && printallnodes=0
+
+#####################################################################################
+# Check the node selection and determine the width of the hostname column
+
+sinfo_options="$all_partitions $partition $hostlist $statelist"
+nodelist=$(sinfo -h -N $sinfo_options -O NodeList:) || die "sinfo returned with an error message"
+
+# The longest hostname, with a minimum of 8 (the width of the "Hostname" header) and a maximum of 20
+hostnamelength=$(wc --max-line-length <<< "$nodelist")
+if (( hostnamelength < 8 )); then
+	hostnamelength=8
+elif (( hostnamelength > 20 )); then
+	echo "Notice: Longest hostname length is $hostnamelength"
+	hostnamelength=20
+	echo "Notice: Longest hostname length is truncated to $hostnamelength"
+fi
+
+#####################################################################################
+#
+# MAIN pestat function: Execute Slurm commands sinfo/squeue, 
+# parse the output witk Awk, and print output.
+
+# Pass these settings as variables to the awk program
+awk_variables=()
+for name in jobgracetime statedown hostnamelength \
+	flaglevel free_mem_less free_mem_more cpuload_delta1 cpuload_delta2 cpuload_blink memory_thres1 memory_thres2 \
+	colors printallnodes uniquenodes omitdown \
+	printgres printaccount printjobname printjobstarttime printjobendtime printtimeused \
+	username groupname accountlist qoslist reservationlist
+do
+	awk_variables+=(-v "$name=${!name}")
+done
+
+# The -O fields are printed at full length, separated by the " " suffix (like squeue below)
+sinfo -h -N $sinfo_options -O "NodeList: ,Partition: ,CPUsState: ,CPUsLoad: ,Memory: ,FreeMem: ,StateCompact: ,Threads: ,Gres: ,GresUsed:" |
+	sort_partitions | awk "${awk_variables[@]}" '
+
+#####################################################################################
+# Functions
+
+# Convert a Slurm time "[days-][[hours:]minutes:]seconds" into seconds
+function seconds(time,    days, f, n, i, s) {
+	days = 0
+	if (split(time, f, "-") == 2) {
+		days = f[1]
+		time = f[2]
+	}
+	n = split(time, f, ":")
+	for (i = 1; i <= n; i++) s = s*60 + f[i]
+	return days*86400 + s
+}
+
+# The number of GPUs in a GRES string like "gpu:A100:4(S:0-1)", or 0 for "(null)"
+function gpucount(gres,    f, n) {
+	sub(/[(,].*/, "", gres)		# Keep only the first GRES, and omit the "(S:0-1)" part
+	n = split(gres, f, ":")
+	return n > 0 ? f[n] + 0 : 0
+}
+
+# The GPUs in a job TRES list like "cpu=8,mem=10G,gres/gpu=1,gres/gpu:a100=1".
+# The specific type "gres/gpu:a100=1" is preferred over the generic "gres/gpu=1".
+function jobgpus(tres) {
+	if (match(tres, /gres\/gpu:[^,]*/) || match(tres, /gres\/gpu=[^,]*/))
+		return substr(tres, RSTART + 5, RLENGTH - 5)	# Omit "gres/"
+	return RED "(null)" NORMAL
+}
+
+# Flag a column of the current node with a "*": severity 1 is RED and 2 is MAGENTA.
+# Count the flag in listnode if nodes with this severity are selected by -f (both) or -F (RED only).
+function setflag(column, severity) {
+	flag[column] = "*"
+	color[column] = (severity == 1) ? RED : MAGENTA
+	if (severity == 1 || flaglevel == 1) listnode++
+}
+
+BEGIN {
+	#####################################################################################
+	# Initialization
+
+	if (colors != 0) {
+		# See http://en.wikipedia.org/wiki/ANSI_escape_code#Colors
+		RED = "\033[1;31m"
+		GREEN = "\033[1;32m"
+		MAGENTA = "\033[1;35m"
+		BLINKRED = "\033[1;5;31m"
+		NORMAL = "\033[0m"
+	}
+	if (omitdown > 0) split(statedown, statedownlist, " ")
+
+	if (accountlist != "") selection = selection " -A " accountlist
+	if (qoslist != "") selection = selection " -q " qoslist
+	if (reservationlist != "") selection = selection " -R " reservationlist
+
+	#####################################################################################
+	# Gather the running jobs with squeue, and collect the job information for each node.
+	# The -O fields are made space-separated by a ": " suffix (requires Slurm 20.02 or later),
+	# and the field list is quoted by \047 (single quote).
+	# NodeList may be very long, and JobName may be empty, so they come last.
+	squeue = "squeue -t RUNNING -h -O \047State: ,JobID: ,JobArrayID: ,UserName: ,GroupName: ,Account: ,StartTime: ,EndTime: ,TimeUsed: ,Partition: ,NumNodes: ,tres-alloc: ,NodeList: ,Name:\047 " selection
+	while ((squeue | getline) > 0) {
+		JobID = $2; JobArrayID = $3; User = $4; Group = $5; Account = $6
+		StartTime = $7; EndTime = $8; TimeUsed = $9; Partition = $10
+		NumNodes = $11; TresAlloc = $12; NodeList = $13; JobName = $14
+		if (groupname != "" && Group != groupname) continue
+		if (JobName == "") JobName = "(None)"
+
+		# The job information to be printed.  Array jobs are shown as JobID(JobArrayID).
+		isarrayjob = (JobArrayID != JobID)
+		JobInfo = JobID (isarrayjob ? "(" JobArrayID ")" : "") " " User
+		if (printaccount == 1) JobInfo = JobInfo "(" Account ")"
+		JobInfo = JobInfo " "
+		if (printgres == 1) JobInfo = JobInfo jobgpus(TresAlloc) " "
+		if (printjobname == 1) JobInfo = JobInfo JobName " "
+		if (printjobstarttime == 1) JobInfo = JobInfo StartTime " "
+		if (printjobendtime == 1) JobInfo = JobInfo EndTime " "
+		if (printtimeused == 1) JobInfo = JobInfo TimeUsed " "
+		TimeUsedSec = seconds(TimeUsed)
+
+		# Expand the NodeList into the node names, unless it is a single node
+		delete jobnodes
+		if (NodeList ~ /[[,]/) {
+			cmd = "scontrol show hostnames " NodeList
+			i = 0
+			while ((cmd | getline) > 0) jobnodes[++i] = $1
+			close(cmd)
+		} else
+			jobnodes[1] = NodeList
+
+		for (i in jobnodes) {
+			n = jobnodes[i]
+			jobs[n] = jobs[n] (n in numjobs ? "| " : "") JobInfo
+			numjobs[n]++
+			if (NumNodes > 1) multinodejobs[n]++
+			if (EndTime > NodeLastEndTime[n]) NodeLastEndTime[n] = EndTime
+			# The TimeUsed of the most recently started job on the node
+			if (mostrecentjob[n] == 0 || TimeUsedSec < mostrecentjob[n]) mostrecentjob[n] = TimeUsedSec
+			# The partition of the jobs, with a "+" if the node runs jobs from several partitions
+			if (partitions[n] == "")
+				partitions[n] = Partition
+			else if (partitions[n] != Partition)
+				multipartitions[n] = "+"
+			if (isarrayjob) arrayjobnode[n] = 1
+			if (User == username) selecteduser[n] = 1
+			if (Group == groupname) selectedgroup[n] = 1
+		}
+	}
+	close(squeue)
+}
+
+{
+	#####################################################################################
+	# Main section: Process one line (node and partition) from sinfo
+
+	node = $1
+	split($3, cpus, "/")		# CPUs in the format "allocated/idle/other/total"
+	allocated_cores = cpus[1]
+	total_cores = cpus[4]
+	cpuload = $4
+	memory = $5
+	freemem = $6
+	state = $7
+	threadspercore = ($8 > 0) ? $8 : 1
+	availgpus = gpucount($9)
+	usedgpus = gpucount($10)
+
+	# Skip nodes which are not selected
+	if (selection != "" && !(node in jobs)) next
+	if (username != "" && !(node in selecteduser)) next
+	if (groupname != "" && !(node in selectedgroup)) next
+	if (uniquenodes > 0 && node in printed) next
+	# Skip nodes that are powered down or reserved for maintenance (see "NODE STATE CODES" in "man sinfo")
+	if (state == "idle~" || state == "drain~" || state == "maint") next
+	gsub(/[$@]/, "", state)		# Strip the "$" (maintenance) and "@" (pending reboot) suffixes
+	if (omitdown > 0)
+		for (i in statedownlist)
+			if (index(state, statedownlist[i]) > 0) next
+
+	# Show the partitions of the jobs on the node, if available (not with the -2 option)
+	if (uniquenodes > 0 && node in partitions) {
+		partition = partitions[node] multipartitions[node]
+		if (index($2, "*") > 0) partition = partition "*"	# The node is in the default partition
+	} else
+		partition = $2
+
+	#####################################################################################
+	# Flag the node and select it for printing.  listnode > 0 means that the node is printed.
+
+	listnode = printallnodes
+	split("state cpu load mem freemem job", columns)
+	for (i in columns) {
+		flag[columns[i]] = " "
+		color[columns[i]] = NORMAL
+	}
+
+	if (free_mem_less > 0) {
+		if (freemem < free_mem_less) listnode++
+	} else if (free_mem_more > 0) {
+		if (freemem > free_mem_more) listnode++
+	} else {
+		# Node states which need attention
+		if (state ~ /^(drain|drng|resv|down|down~|error|comp|maint|boot)$/) setflag("state", 1)
+
+		# The ideal CPU load range of the node
+		if (usedgpus > 0) {
+			# GPU nodes: At least 1 CPU task per GPU, and at most the share of cores of the GPUs used
+			ideal_load_min = usedgpus
+			ideal_load_max = total_cores * usedgpus / availgpus
+		} else {
+			# A load of 1..threadspercore per physical core is OK
+			ideal_load_min = allocated_cores / threadspercore
+			ideal_load_max = allocated_cores
+		}
+		if (cpuload > ideal_load_max + cpuload_delta1 || cpuload < ideal_load_min - cpuload_delta1)
+			setflag("load", 1)
+		else if (cpuload > ideal_load_max + cpuload_delta2 || cpuload < ideal_load_min - cpuload_delta2)
+			setflag("load", 2)
+		# Blink only for nodes running jobs: Slurm reports the 15-minute load average, so
+		# idle, planned, completing and booting nodes may have a significant load for a while after the last job
+		if (color["load"] == RED && cpuload > cpuload_blink * ideal_load_max && state !~ /^(idle|boot|plnd|comp)/)
+			color["load"] = BLINKRED
+		if (flag["load"] == "*") color["cpu"] = GREEN
+
+		# Jobs: There should be at least 1 core per job, and multi-node jobs should not
+		# run on partly allocated nodes (state "mix")
+		if (numjobs[node] > allocated_cores)
+			setflag("job", 1)
+		else if (state == "mix" && multinodejobs[node] > 0)
+			setflag("job", 2)
+
+		# Free memory
+		if (freemem < memory*memory_thres1)
+			setflag("freemem", 1)
+		else if (freemem < memory*memory_thres2)
+			setflag("freemem", 2)
+		if (flag["freemem"] == "*") color["mem"] = GREEN
+	}
+
+	# Do not flag nodes whose most recently started job was started less than jobgracetime
+	# seconds ago, because Slurm reports the 15-minute load average
+	if (mostrecentjob[node] > 0 && mostrecentjob[node] < jobgracetime) listnode = printallnodes
+	if (listnode <= 0) next
+
+	#####################################################################################
+	# Print the node
+
+	# Print the node (in the END section, after the header)
+
+	printed[node] = 1
+	if (node in arrayjobnode) arrayjobs_printed++
+	if (printjobendtime == 1 && numjobs[node] > 1) jobs[node] = jobs[node] "| LASTJOB=" NodeLastEndTime[node]
+	line = sprintf("%-*s %15s ", hostnamelength, node, partition)
+	line = line sprintf("%s%7s%1s%s ", color["state"], state, flag["state"], NORMAL)
+	line = line sprintf("%s%3d%s %3d ", color["cpu"], allocated_cores, NORMAL, total_cores)
+	line = line sprintf("%s%7.2f%1s%s ", color["load"], cpuload, flag["load"], NORMAL)
+	line = line sprintf("%s%8d %s%8d%1s%s ", color["mem"], memory, color["freemem"], freemem, flag["freemem"], NORMAL)
+	if (printgres == 1) line = line sprintf("%2d/%-2d ", availgpus, usedgpus)
+	output[++nlines] = line sprintf("%s%s%1s%s", color["job"], jobs[node], flag["job"], NORMAL)
+}
+
+END {
+	#####################################################################################
+	# Print the column header, and then the nodes.  The header shows "(JobArrayID)"
+	# only if a printed node runs array jobs.
+
+	JobInfo = (arrayjobs_printed > 0) ? "JobID(JobArrayID)" : "JobID"
+	JobInfo = JobInfo ((printaccount == 1) ? " User(Account)" : " User")
+	if (printgres == 1) JobInfo = JobInfo " GRES/job"
+	if (printjobname == 1) JobInfo = JobInfo " JobName"
+	if (printjobstarttime == 1) JobInfo = JobInfo " StartTime"
+	if (printjobendtime == 1) JobInfo = JobInfo " EndTime"
+	if (printtimeused == 1) JobInfo = JobInfo " TimeUsed"
+	JobInfo = JobInfo " | ..."
+	header = "%-*s %15s %8s %7s %8s %8s %8s  " ((printgres == 1) ? "%5s " : "%s") "%s\n"
+	printf(header, hostnamelength, "Hostname", "Partition", "Node", "Num_CPU", "CPUload", "Memsize", "Freemem", (printgres == 1) ? "GRES/" : "", "Joblist")
+	printf(header, hostnamelength, "", "", "State", "Use/Tot", "(15min)", "(MB)", "(MB)", (printgres == 1) ? "used " : "", JobInfo)
+	for (i = 1; i <= nlines; i++) print output[i]
+}'
+

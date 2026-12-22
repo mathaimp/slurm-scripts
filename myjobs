@@ -1,0 +1,127 @@
+#!/bin/bash
+# Your queued and running jobs: state, time used/left, GPUs, and for pending
+# jobs the reason in plain words plus Slurm's estimated start time.
+# Colors on in a terminal; NO_COLOR=1 / FORCE_COLOR=1 to override.
+
+set -o pipefail
+
+usage() {
+    cat <<'EOF'
+Usage: myjobs
+
+Show your running and pending Slurm jobs with elapsed/remaining time,
+GPU counts, and plain-English pending reasons with estimated start times.
+
+Options:
+  -h, --help    Show this help message
+EOF
+}
+
+case ${1:-} in
+    -h|--help) usage; exit 0 ;;
+    -*)        echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+esac
+if (( $# > 0 )); then
+    echo "Error: too many arguments." >&2
+    usage >&2
+    exit 1
+fi
+
+unset SQUEUE_FORMAT SLURM_TIME_FORMAT
+
+color=0
+{ [ -t 1 ] && [ -z "$NO_COLOR" ]; } || [ -n "$FORCE_COLOR" ] && color=1
+
+out=$(squeue --me -h -S "-t,i" -O "JobID:|,State:|,TimeUsed:|,TimeLeft:|,Partition:|,NumNodes:|,NumTasks:|,StartTime:|,tres-alloc:|,tres-per-job:|,tres-per-node:|,tres-per-task:|,Dependency:|,ReasonList:|,Name:") || exit 1
+
+if [[ -z $out ]]; then
+    echo "No jobs in the queue."
+    exit 0
+fi
+
+printf '%s\n' "$out" | awk -F'|' -v color="$color" '
+function c(code, s) { return color ? "\033[" code "m" s "\033[0m" : s }
+function reason(r, dep) {
+    if (r ~ /^Resources/)                 return "waiting for free resources"
+    if (r ~ /^Priority/)                  return "other jobs ahead in priority"
+    if (r ~ /DependencyNeverSatisfied/)   return dep != "" ? "dependency failed (" dep ") - will never start" : "dependency failed - will never start"
+    if (r ~ /^Dependency/)                return dep != "" ? "waiting on dependency (" dep ")" : "waiting on a dependency"
+    if (r ~ /^BeginTime/)                 return "scheduled for a later begin time"
+    if (r ~ /^JobHeld(User|Admin)/)       return "held (scontrol release <id>)"
+    if (r ~ /ReqNodeNotAvail/)            return "requested node down/drained/reserved"
+    if (r ~ /BadConstraints/)             return "invalid node constraint - will not start"
+    if (r ~ /InvalidQOS/)                 return "invalid QOS - will not start"
+    if (r ~ /InvalidAccount/)             return "invalid account - will not start"
+    if (r ~ /PartitionDown/)              return "partition is down - will not start"
+    if (r ~ /PartitionInactive/)          return "partition is inactive - will not start"
+    if (r ~ /PartitionTimeLimit/)         return "time limit over partition max - will not start"
+    if (r ~ /PartitionNodeLimit/)         return "too many nodes for partition - will not start"
+    if (r ~ /GRES/)                       return "GPU limit reached (" r ")"
+    if (r ~ /MaxJobsPerUser|MaxSubmit/)   return "job count limit reached"
+    if (r ~ /CPU/)                        return "CPU limit reached (" r ")"
+    if (r ~ /Mem/)                        return "memory limit reached (" r ")"
+    if (r ~ /QOS|Assoc/)                  return "account/QOS limit (" r ")"
+    return r
+}
+function gpus_from_alloc(s,   n, parts, i, v, typed_sum) {
+    if (s == "" || s == "N/A") return 0
+    typed_sum = 0
+    n = split(s, parts, ",")
+    for (i = 1; i <= n; i++) {
+        if (parts[i] ~ /^gres\/gpu=[0-9]+$/) {
+            v = parts[i]; sub(/^[^=]*=/, "", v); return v + 0
+        } else if (parts[i] ~ /^gres\/gpu:[^=]+=[0-9]+$/) {
+            v = parts[i]; sub(/^[^=]*=/, "", v); typed_sum += v + 0
+        }
+    }
+    return typed_sum
+}
+function gpus_from_req(s,   n, parts, i, p, m, q, tot) {
+    if (s == "" || s == "N/A") return 0
+    gsub(/\([^)]*\)/, "", s)
+    tot = 0
+    n = split(s, parts, ",")
+    for (i = 1; i <= n; i++) {
+        p = parts[i]
+        if (p ~ /^(gres[\/:])?gpu([:=]|$)/) {
+            m = split(p, q, /[:=]/)
+            if (q[m] ~ /^[0-9]+$/) tot += q[m] + 0
+            else tot += 1
+        }
+    }
+    return tot
+}
+NF >= 15 {
+    if (tot == 0) {
+        printf "%s\n", c("1", sprintf("%-12s %-22s %-10s %-11s %-11s %-4s %-10s %s",
+            "JobID", "Name", "State", "Elapsed", "Left", "GPU", "Partition", "Nodes / Why pending"))
+    }
+    id = $1; st = $2; el = $3; left = $4; pt = $5; nn = $6 + 0; nt = $7 + 0
+    start = $8; t_alloc = $9; t_job = $10; t_node = $11; t_task = $12; dep = $13; r = $14
+    name = $15
+    for (i = 16; i <= NF; i++) name = name "|" $i
+    if (length(name) > 22) name = substr(name, 1, 21) "~"
+    if (dep == "(null)" || dep == "N/A") dep = ""
+
+    g = gpus_from_alloc(t_alloc)
+    if (g == 0) g = gpus_from_req(t_job)
+    if (g == 0) { gp = gpus_from_req(t_node); if (gp > 0) g = gp * (nn > 0 ? nn : 1) }
+    if (g == 0) { gp = gpus_from_req(t_task); if (gp > 0) g = gp * (nt > 0 ? nt : 1) }
+    if (g == 0) g = "-"
+
+    sc = (st == "RUNNING") ? "32" : (st == "PENDING") ? "33" : (st ~ /COMPLETING|CONFIGURING/) ? "36" : "31"
+    if (st == "PENDING") {
+        gsub(/[()]/, "", r); why = reason(r, dep)
+        if (dep != "" && r !~ /Dependency/) why = why " [dep: " dep "]"
+        if (start != "N/A" && start != "") { sub(/T/, " ", start); why = why ", est. start " substr(start, 1, 16) }
+        wc = (why ~ /will not start|never start|held/) ? "31" : "33"
+        tail = c(wc, why); el = "-"
+    } else tail = r
+    printf "%-12s %-22s %s %-11s %-11s %-4s %-10s %s\n", id, name, c(sc, sprintf("%-10s", st)), el, left, g, pt, tail
+    cnt[st]++; tot++
+}
+END {
+    if (tot == 0) { print "No jobs in the queue."; exit }
+    s = ""; for (k in cnt) s = s (s ? ", " : "") cnt[k] " " tolower(k)
+    printf "%s\n", c("1", tot " job" (tot > 1 ? "s" : "") ": " s)
+}'

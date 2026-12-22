@@ -1,0 +1,71 @@
+#!/bin/bash
+# Refresh the timestamps (access + modified) of every file, folder and link
+# under a directory, so a scratch purge based on file age skips them.
+#
+# Usage: keep_scratch [-n] <dir>
+#        keep_scratch -h | --help
+#
+# Scratch is per node: run this ON the node whose scratch you want to keep.
+
+set -o pipefail
+
+usage() {
+    cat <<'EOF'
+Usage: keep_scratch [-n] <dir>
+
+Refresh the access and modified timestamps of every file, directory, and
+symlink under <dir> (on the same filesystem) so age-based scratch purges
+skip them.
+
+Options:
+  -n, --dry-run   Count items that would be touched without modifying anything
+  -h, --help      Show this help message
+
+Note: Scratch is per node; run this ON the node whose scratch you want to keep.
+EOF
+}
+
+dry=false
+while (( $# )); do
+    case $1 in
+        -n|--dry-run) dry=true; shift ;;
+        -h|--help)    usage; exit 0 ;;
+        --)           shift; break ;;
+        -*)           echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+        *)            break ;;
+    esac
+done
+
+if (( $# == 0 )); then
+    echo "Error: a directory path is required." >&2
+    usage >&2
+    exit 1
+elif (( $# > 1 )); then
+    echo "Error: too many arguments." >&2
+    usage >&2
+    exit 1
+fi
+
+target=$1
+if [[ ! -e $target ]]; then
+    echo "Not found: $target" >&2
+    exit 1
+fi
+dir=$(realpath "$target") || exit 1
+[[ -d $dir ]] || { echo "Not a directory: $dir" >&2; exit 1; }
+
+n=$(find "$dir" -xdev -printf 'x' | wc -c)
+if $dry; then
+    echo "$(hostname -s): $n items under $dir would be touched (dry run)"
+    exit 0
+fi
+
+echo "$(hostname -s): touching $n items under $dir ..."
+# -c: never create files   -h: touch symlinks themselves, not their targets
+# -xdev: stay on this filesystem
+if find "$dir" -xdev -print0 | xargs -0 -r touch -c -h; then
+    echo "Done. Everything under $dir is now dated $(date '+%Y-%m-%d %H:%M')."
+else
+    echo "Done, but some items could not be touched (see errors above)." >&2
+    exit 1
+fi
